@@ -1,0 +1,6 @@
+{
+  "name": "Greenova",
+  "description": "Scan waste, verify eco-friendly disposals, analyze grocery bills, track donations, and redeem sustainable rewards.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

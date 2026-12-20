@@ -1,0 +1,1164 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+import 'package:flutter/material.dart';
+import 'package:google_mlkit_image_labeling/google_mlkit_image_labeling.dart';
+import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
+import 'package:http/http.dart' as http;
+import 'package:image_picker/image_picker.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:video_thumbnail/video_thumbnail.dart';
+
+// =====================================================================
+//  GREENOVA v2 - Scan it. Sort it. Earn for it.
+//  - AI identifies waste (cloud vision AI, offline ML Kit as backup)
+//  - Points only after a video of the disposal is verified by AI
+//  - Balanced points + daily cap
+// =====================================================================
+
+// PASTE YOUR ANTHROPIC API KEY BETWEEN THE QUOTES (never upload it to GitHub).
+const String aiKey = 'PASTE_YOUR_API_KEY_HERE';
+const String aiModel = 'claude-haiku-5-5';
+const int dailyCap = 30; // max points per day from disposal scans
+
+bool get aiEnabled => aiKey.isNotEmpty && !aiKey.startsWith('PASTE');
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await app.load();
+  runApp(const GreenovaApp());
+}
+
+// ---------------------------------------------------------------------
+//  DATA
+// ---------------------------------------------------------------------
+
+class WasteItem {
+  final String key, name, bin, tip, idea;
+  final Color color;
+  final IconData icon;
+  final int points;
+  final List<String> keywords;
+  const WasteItem(this.key, this.name, this.bin, this.color, this.icon,
+      this.tip, this.idea, this.points, this.keywords);
+}
+
+const wasteItems = [
+  WasteItem('plastic', 'Plastic', 'Plastic bin', Colors.blue, Icons.local_drink,
+      'Rinse it and flatten it first.',
+      'Turn it into a plant pot, a bird feeder or a desk organizer.', 2,
+      ['bottle', 'plastic', 'water bottle', 'plastic bottle', 'drinkware']),
+  WasteItem('paper', 'Paper', 'Paper bin', Colors.amber, Icons.description,
+      'Keep it dry and clean.',
+      'Use it as gift wrap, for papier-mache, or to line drawers.', 1,
+      ['newspaper', 'paper', 'magazine', 'book']),
+  WasteItem('cardboard', 'Cardboard', 'Paper bin', Colors.amber,
+      Icons.inventory_2, 'Flatten it to save space.',
+      'Make a storage box, a cat house or a kids craft project.', 2,
+      ['box', 'cardboard', 'carton']),
+  WasteItem('glass', 'Glass', 'Glass bin', Colors.teal, Icons.wine_bar,
+      'Rinse it out. Do not mix with ceramics.',
+      'Reuse as a storage jar, a candle holder or a flower vase.', 3,
+      ['jar', 'glass', 'glass bottle', 'wine bottle']),
+  WasteItem('metal', 'Metal', 'Metal bin', Colors.blueGrey, Icons.settings,
+      'Empty it and rinse it. Metal can be recycled forever.',
+      'Make a pen stand or a planter. Sand the edge first.', 3,
+      ['can', 'tin', 'soda', 'metal', 'aluminum', 'aluminium']),
+  WasteItem('organic', 'Food waste', 'Compost / wet waste', Colors.green,
+      Icons.eco, 'Compost it. Never mix with plastic.',
+      'Start a small compost pile or use peels as plant fertilizer.', 1,
+      ['banana', 'fruit', 'food', 'peel', 'vegetable']),
+  WasteItem('ewaste', 'E-waste', 'E-waste drop-off', Colors.deepPurple,
+      Icons.devices, 'Take it to an e-waste collection point.',
+      'Donate it if it works, or trade it in for parts recycling.', 10,
+      ['phone', 'mobile phone', 'smartphone', 'gadget', 'electronics', 'laptop', 'computer']),
+  WasteItem('battery', 'Battery', 'Hazardous drop-off', Colors.red,
+      Icons.warning_amber, 'Keep it separate and take it to a drop-off point.',
+      'Never reuse leaking batteries. Switch to rechargeable ones.', 8,
+      ['battery']),
+];
+
+const generalWaste = WasteItem('other', 'General waste', 'General waste bin',
+    Colors.grey, Icons.delete, 'Put it in the general waste bin.',
+    'Think about whether it can be reused before throwing it away.', 1, []);
+
+const clothesWords = [
+  'clothing', 'shirt', 't-shirt', 'jeans', 'dress', 'jacket', 'trousers',
+  'sleeve', 'textile', 'sweater', 'pants', 'hoodie', 'coat', 'skirt', 'outerwear'
+];
+const stationeryWords = [
+  'pen', 'pencil', 'notebook', 'book', 'stationery', 'eraser', 'ruler',
+  'marker', 'office supplies', 'writing instrument', 'highlighter'
+];
+const ecoPackWords = [
+  'paper', 'cardboard', 'paper bag', 'carton', 'bamboo', 'wood', 'leaf', 'box'
+];
+const plasticPackWords = ['plastic', 'foam', 'styrofoam', 'bottle', 'cling film'];
+
+const ecoBillWords = [
+  'organic', 'reusable', 'bamboo', 'recycled', 'refill', 'compost',
+  'biodegradable', 'eco', 'loose', 'local', 'cloth bag', 'paper bag', 'steel',
+  'fresh', 'vegetable', 'fruit', 'millet', 'lentil', 'dal'
+];
+const harmfulBillWords = [
+  'plastic', 'cola', 'soda', 'chips', 'disposable', 'foam', 'styrofoam',
+  'sachet', 'energy drink', 'instant noodle', 'cling', 'bottled water'
+];
+
+const clothesCenters = [
+  ['Hope Clothing Bank', '1.2 km'],
+  ['Warm Hands Donation Point', '2.4 km'],
+  ['Community Care Center', '3.1 km'],
+];
+const stationeryCenters = [
+  ['Bright Minds Stationery Drive', '1.8 km'],
+  ['Books for All Library', '2.7 km'],
+  ['Community Care Center', '3.1 km'],
+];
+
+class Product {
+  final String name;
+  final int cost;
+  final IconData icon;
+  const Product(this.name, this.cost, this.icon);
+}
+
+const products = [
+  Product('Steel straw set', 30, Icons.straighten),
+  Product('Beeswax food wraps', 50, Icons.layers),
+  Product('Reusable cloth bag', 60, Icons.shopping_bag),
+  Product('Bamboo water bottle', 100, Icons.water_drop),
+  Product('Compost bin (small)', 200, Icons.recycling),
+  Product('Eco paint (1 L)', 250, Icons.format_paint),
+];
+
+const events = [
+  ['River clean-up drive', 'Sat, 8:00 AM', 'Riverside Park'],
+  ['Tree plantation day', 'Sun, 9:30 AM', 'Community Ground'],
+  ['E-waste collection camp', 'Next Sat, 10:00 AM', 'Town Hall'],
+  ['Upcycling workshop', 'Next Sun, 3:00 PM', 'Youth Center'],
+];
+
+// ---------------------------------------------------------------------
+//  APP STATE (saved offline)
+// ---------------------------------------------------------------------
+
+class AppState extends ChangeNotifier {
+  int points = 0, count = 0, streak = 0, todayPts = 0;
+  String todayKey = '';
+  DateTime? lastDay;
+  String city = '';
+  bool demoMode = false; // skips the disposal video check (for testing)
+  List<String> pending = []; // "Type|Center|Points"
+
+  DateTime _today() {
+    final n = DateTime.now();
+    return DateTime.utc(n.year, n.month, n.day);
+  }
+
+  Future<void> load() async {
+    final p = await SharedPreferences.getInstance();
+    points = p.getInt('points') ?? 0;
+    count = p.getInt('count') ?? 0;
+    streak = p.getInt('streak') ?? 0;
+    todayPts = p.getInt('todayPts') ?? 0;
+    todayKey = p.getString('todayKey') ?? '';
+    city = p.getString('city') ?? '';
+    pending = p.getStringList('pending') ?? [];
+    final last = p.getString('lastDay');
+    lastDay = last == null ? null : DateTime.parse(last);
+    if (lastDay != null && _today().difference(lastDay!).inDays > 1) streak = 0;
+  }
+
+  Future<void> _save() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setInt('points', points);
+    await p.setInt('count', count);
+    await p.setInt('streak', streak);
+    await p.setInt('todayPts', todayPts);
+    await p.setString('todayKey', todayKey);
+    await p.setString('city', city);
+    await p.setStringList('pending', pending);
+    if (lastDay != null) await p.setString('lastDay', lastDay!.toIso8601String());
+  }
+
+  /// Returns how many points were actually given.
+  int addPoints(int pts, {bool capped = false}) {
+    final today = _today();
+    final key = today.toIso8601String();
+    if (todayKey != key) {
+      todayKey = key;
+      todayPts = 0;
+    }
+    var give = pts;
+    if (capped) give = max(0, min(pts, dailyCap - todayPts));
+    if (give == 0) return 0;
+
+    if (lastDay == null) {
+      streak = 1;
+    } else {
+      final gap = today.difference(lastDay!).inDays;
+      if (gap == 1) {
+        streak++;
+      } else if (gap > 1 || streak == 0) {
+        streak = 1;
+      }
+    }
+    lastDay = today;
+    if (capped) todayPts += give;
+    points += give;
+    count++;
+    notifyListeners();
+    _save();
+    return give;
+  }
+
+  bool spend(int cost) {
+    if (points < cost) return false;
+    points -= cost;
+    notifyListeners();
+    _save();
+    return true;
+  }
+
+  void toggleDemo() {
+    demoMode = !demoMode;
+    notifyListeners();
+  }
+
+  void setCity(String c) {
+    city = c;
+    notifyListeners();
+    _save();
+  }
+
+  void addPending(String entry) {
+    pending.add(entry);
+    notifyListeners();
+    _save();
+  }
+
+  void verifyPending(int i) {
+    final pts = int.parse(pending[i].split('|')[2]);
+    pending.removeAt(i);
+    addPoints(pts);
+  }
+
+  Future<void> reset() async {
+    final p = await SharedPreferences.getInstance();
+    await p.clear();
+    points = 0;
+    count = 0;
+    streak = 0;
+    todayPts = 0;
+    todayKey = '';
+    lastDay = null;
+    pending = [];
+    notifyListeners();
+  }
+}
+
+final app = AppState();
+
+// ---------------------------------------------------------------------
+//  AI
+// ---------------------------------------------------------------------
+
+class Img {
+  final Uint8List bytes;
+  final String type;
+  Img(this.bytes, this.type);
+}
+
+Future<Img> loadImg(String path) async {
+  final b = await File(path).readAsBytes();
+  final l = path.toLowerCase();
+  final t = l.endsWith('.png')
+      ? 'image/png'
+      : l.endsWith('.webp')
+          ? 'image/webp'
+          : 'image/jpeg';
+  return Img(b, t);
+}
+
+/// Sends images + a prompt to the cloud AI and returns the JSON it replies with.
+Future<Map<String, dynamic>> askAI(List<Img> images, String prompt) async {
+  final content = <Map<String, dynamic>>[
+    for (final i in images)
+      {
+        'type': 'image',
+        'source': {
+          'type': 'base64',
+          'media_type': i.type,
+          'data': base64Encode(i.bytes),
+        },
+      },
+    {'type': 'text', 'text': prompt},
+  ];
+  final res = await http
+      .post(
+        Uri.parse('https://api.anthropic.com/v1/messages'),
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': aiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: jsonEncode({
+          'model': aiModel,
+          'max_tokens': 300,
+          'messages': [
+            {'role': 'user', 'content': content},
+          ],
+        }),
+      )
+      .timeout(const Duration(seconds: 30));
+  if (res.statusCode != 200) {
+    throw Exception('AI error ${res.statusCode}');
+  }
+  final parts = (jsonDecode(res.body)['content'] as List);
+  final text = parts.map((c) => (c['text'] ?? '').toString()).join();
+  final s = text.indexOf('{');
+  final e = text.lastIndexOf('}');
+  if (s < 0 || e < s) throw Exception('AI gave an unreadable answer');
+  return jsonDecode(text.substring(s, e + 1)) as Map<String, dynamic>;
+}
+
+const idPrompt =
+    'You are a waste-sorting assistant. Look at the photo and identify the main '
+    'waste item (even if it is crushed, dirty or partly hidden). Reply with ONLY '
+    'JSON, no other text: {"item":"short name like crushed plastic bottle",'
+    '"category":"one of plastic|paper|cardboard|glass|metal|organic|ewaste|battery|other|none",'
+    '"tip":"one short disposal tip","idea":"one short reuse or recycling idea"}. '
+    'Use category "none" only if no waste item is visible.';
+
+String verifyPrompt(String item) =>
+    'These frames come from a short video. The user says they are disposing of: '
+    '$item. Decide whether the frames show a person actually putting that kind of '
+    'item into a bin, recycling container or waste collection point. Reply with '
+    'ONLY JSON: {"verified":true or false,"reason":"one short sentence"}.';
+
+class Identified {
+  final WasteItem? item;
+  final String name, tip, idea;
+  final bool byAI;
+  const Identified(this.item, this.name, this.tip, this.idea, this.byAI);
+  const Identified.fail()
+      : item = null,
+        name = '',
+        tip = '',
+        idea = '',
+        byAI = false;
+}
+
+/// Cloud AI first; falls back to the offline ML Kit model if there is no internet.
+Future<Identified> identify(String path) async {
+  if (aiEnabled) {
+    try {
+      final r = await askAI([await loadImg(path)], idPrompt);
+      final cat = (r['category'] ?? 'other').toString();
+      if (cat == 'none') return const Identified.fail();
+      final base =
+          wasteItems.firstWhere((w) => w.key == cat, orElse: () => generalWaste);
+      return Identified(
+        base,
+        (r['item'] ?? base.name).toString(),
+        (r['tip'] ?? base.tip).toString(),
+        (r['idea'] ?? base.idea).toString(),
+        true,
+      );
+    } catch (_) {
+      // no internet or API problem: use the offline model below
+    }
+  }
+  final labels = await labelsOf(path);
+  for (final l in labels) {
+    for (final it in wasteItems) {
+      if (hasWord([l], it.keywords)) {
+        return Identified(it, it.name, it.tip, it.idea, false);
+      }
+    }
+  }
+  return const Identified.fail();
+}
+
+Future<List<Img>> videoFrames(String videoPath) async {
+  final out = <Img>[];
+  for (final t in [500, 2000, 4000]) {
+    final data = await VideoThumbnail.thumbnailData(
+      video: videoPath,
+      imageFormat: ImageFormat.JPEG,
+      timeMs: t,
+      maxWidth: 640,
+      quality: 70,
+    );
+    if (data != null) out.add(Img(data, 'image/jpeg'));
+  }
+  return out;
+}
+
+// Offline ML Kit (used for backup, bills, packaging, donations)
+final _labeler = ImageLabeler(options: ImageLabelerOptions(confidenceThreshold: 0.4));
+final _recognizer = TextRecognizer();
+
+Future<List<String>> labelsOf(String path) async {
+  final l = await _labeler.processImage(InputImage.fromFilePath(path));
+  l.sort((a, b) => b.confidence.compareTo(a.confidence));
+  return l.map((e) => e.label.toLowerCase()).toList();
+}
+
+Future<String> textOf(String path) async {
+  final r = await _recognizer.processImage(InputImage.fromFilePath(path));
+  return r.text.toLowerCase();
+}
+
+bool hasWord(List<String> labels, List<String> keys) =>
+    labels.any((l) => keys.any((k) => ' $l '.contains(' $k ')));
+
+// ---------------------------------------------------------------------
+//  UI HELPERS
+// ---------------------------------------------------------------------
+
+void toast(BuildContext c, String m) =>
+    ScaffoldMessenger.of(c).showSnackBar(SnackBar(content: Text(m)));
+
+Future<String?> pickPhoto(BuildContext context) async {
+  final source = await showModalBottomSheet<ImageSource>(
+    context: context,
+    builder: (c) => SafeArea(
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        ListTile(
+          leading: const Icon(Icons.camera_alt),
+          title: const Text('Camera'),
+          onTap: () => Navigator.pop(c, ImageSource.camera),
+        ),
+        ListTile(
+          leading: const Icon(Icons.photo_library),
+          title: const Text('Gallery'),
+          onTap: () => Navigator.pop(c, ImageSource.gallery),
+        ),
+      ]),
+    ),
+  );
+  if (source == null) return null;
+  final x = await ImagePicker()
+      .pickImage(source: source, imageQuality: 80, maxWidth: 1024, maxHeight: 1024);
+  return x?.path;
+}
+
+Future<T?> analyze<T>(BuildContext context, Future<T> Function(String) job) async {
+  final path = await pickPhoto(context);
+  if (path == null || !context.mounted) return null;
+  showDialog(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => const Center(child: CircularProgressIndicator()),
+  );
+  try {
+    return await job(path);
+  } catch (e) {
+    if (context.mounted) toast(context, 'Scan failed: $e');
+    return null;
+  } finally {
+    if (context.mounted) Navigator.of(context).pop();
+  }
+}
+
+void resultSheet(
+  BuildContext context, {
+  required IconData icon,
+  required Color color,
+  required String title,
+  required String subtitle,
+  String? body,
+  String actionLabel = 'OK',
+  VoidCallback? onAction,
+}) {
+  showModalBottomSheet(
+    context: context,
+    isScrollControlled: true,
+    builder: (ctx) => SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 56, color: color),
+            const SizedBox(height: 12),
+            Text(title,
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 8),
+            Text(subtitle,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 17, color: color)),
+            if (body != null) ...[
+              const SizedBox(height: 8),
+              Text(body, textAlign: TextAlign.center),
+            ],
+            const SizedBox(height: 20),
+            FilledButton(
+              onPressed: () {
+                Navigator.pop(ctx);
+                onAction?.call();
+              },
+              child: Text(actionLabel),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------------
+//  APP + SHELL
+// ---------------------------------------------------------------------
+
+class GreenovaApp extends StatelessWidget {
+  const GreenovaApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Greenova',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(colorSchemeSeed: Colors.green, useMaterial3: true),
+      home: const Shell(),
+    );
+  }
+}
+
+class Shell extends StatefulWidget {
+  const Shell({super.key});
+
+  @override
+  State<Shell> createState() => _ShellState();
+}
+
+class _ShellState extends State<Shell> {
+  int _i = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (app.city.isEmpty) _askCity();
+    });
+  }
+
+  Future<void> _askCity() async {
+    final c = TextEditingController();
+    await showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Welcome to Greenova 🌱'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('Where are you? We use this to show eco events near you.'),
+            const SizedBox(height: 12),
+            TextField(
+              controller: c,
+              decoration: const InputDecoration(
+                  labelText: 'Your city or area', border: OutlineInputBorder()),
+            ),
+          ],
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () {
+              final t = c.text.trim();
+              app.setCity(t.isEmpty ? 'your area' : t);
+              Navigator.pop(ctx);
+            },
+            child: const Text('Continue'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const pages = [HomePage(), DonatePage(), MarketPage(), EventsPage()];
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Greenova 🌱'),
+        centerTitle: true,
+        actions: [
+          ListenableBuilder(
+            listenable: app,
+            builder: (context, _) => IconButton(
+              tooltip: 'Demo mode (skips disposal video)',
+              icon: Icon(app.demoMode ? Icons.science : Icons.science_outlined,
+                  color: app.demoMode ? Colors.orange : null),
+              onPressed: () {
+                app.toggleDemo();
+                toast(context, app.demoMode
+                    ? 'Demo mode ON: disposal video check skipped'
+                    : 'Demo mode OFF: video proof required');
+              },
+            ),
+          ),
+          IconButton(
+            tooltip: 'Reset progress',
+            icon: const Icon(Icons.restart_alt),
+            onPressed: () => app.reset(),
+          ),
+        ],
+      ),
+      body: IndexedStack(index: _i, children: pages),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _i,
+        onDestinationSelected: (i) => setState(() => _i = i),
+        destinations: const [
+          NavigationDestination(icon: Icon(Icons.home), label: 'Home'),
+          NavigationDestination(icon: Icon(Icons.volunteer_activism), label: 'Donate'),
+          NavigationDestination(icon: Icon(Icons.storefront), label: 'Market'),
+          NavigationDestination(icon: Icon(Icons.event), label: 'Events'),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------
+//  HOME: stats + all scanners
+// ---------------------------------------------------------------------
+
+class HomePage extends StatelessWidget {
+  const HomePage({super.key});
+
+  void _award(BuildContext context, int pts) {
+    final got = app.addPoints(pts, capped: true);
+    toast(
+      context,
+      got > 0
+          ? '+$got eco points 🌱'
+          : 'Daily limit of $dailyCap disposal points reached. Come back tomorrow!',
+    );
+  }
+
+  Future<void> _scanWaste(BuildContext context) async {
+    final id = await analyze<Identified>(context, identify);
+    if (id == null || !context.mounted) return;
+    final item = id.item;
+    if (item == null) {
+      toast(context, 'Could not identify a waste item. Move closer, use good light and try again.');
+      return;
+    }
+    resultSheet(
+      context,
+      icon: item.icon,
+      color: item.color,
+      title: id.name,
+      subtitle: 'Goes in: ${item.bin}',
+      body: '${id.tip}\n\n♻️ Idea: ${id.idea}\n\n'
+          '${id.byAI ? "Identified by AI" : "Identified offline"}',
+      actionLabel: app.demoMode
+          ? 'I disposed of it (+${item.points}) [demo]'
+          : 'Record disposal video (+${item.points} points)',
+      onAction: () => _verifyDisposal(context, id.name, item),
+    );
+  }
+
+  Future<void> _verifyDisposal(BuildContext context, String name, WasteItem item) async {
+    if (app.demoMode) {
+      _award(context, item.points);
+      return;
+    }
+    if (!aiEnabled) {
+      toast(context, 'Add your AI key to verify videos, or turn on demo mode (flask icon).');
+      return;
+    }
+    final v = await ImagePicker().pickVideo(
+      source: ImageSource.camera,
+      maxDuration: const Duration(seconds: 6),
+    );
+    if (v == null || !context.mounted) return;
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const Center(child: CircularProgressIndicator()),
+    );
+    Map<String, dynamic>? r;
+    String? err;
+    try {
+      final frames = await videoFrames(v.path);
+      if (frames.isEmpty) throw Exception('could not read the video');
+      r = await askAI(frames, verifyPrompt(name));
+    } catch (e) {
+      err = '$e';
+    }
+    if (context.mounted) Navigator.of(context).pop();
+    if (!context.mounted) return;
+    if (err != null) {
+      toast(context, 'Could not verify the video (check internet). $err');
+      return;
+    }
+    if (r?['verified'] == true) {
+      _award(context, item.points);
+    } else {
+      showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Disposal not verified'),
+          content: Text('${r?['reason'] ?? 'The video did not clearly show the disposal.'}\n\n'
+              'Record a short video showing the item going into the bin.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
+          ],
+        ),
+      );
+    }
+  }
+
+  Future<void> _scanTruck(BuildContext context) async {
+    final path = await analyze<String>(context, (p) async => p);
+    if (path == null || !context.mounted) return;
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Padding(
+            padding: EdgeInsets.all(16),
+            child: Text('Garbage size: choose the closest match',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+          ),
+          for (final s in const [
+            ['Small bag', 3],
+            ['Medium (2-3 bags)', 6],
+            ['Large load', 10],
+          ])
+            ListTile(
+              leading: const Icon(Icons.local_shipping),
+              title: Text(s[0] as String),
+              trailing: Text('+${s[1]} pts'),
+              onTap: () {
+                Navigator.pop(ctx);
+                app.addPoints(s[1] as int);
+                toast(context, '+${s[1]} eco points 🌱');
+              },
+            ),
+        ]),
+      ),
+    );
+  }
+
+  Future<void> _scanBill(BuildContext context) async {
+    final text = await analyze(context, textOf);
+    if (text == null || !context.mounted) return;
+    final eco = ecoBillWords.where(text.contains).toList();
+    final bad = harmfulBillWords.where(text.contains).toList();
+    if (eco.isEmpty && bad.isEmpty) {
+      toast(context, 'Could not read any known items on this bill. Try a clearer photo.');
+      return;
+    }
+    final total = eco.length + bad.length;
+    final pct = (eco.length * 100 / total).round();
+    final pts = max(0, min(15, eco.length * 2 - bad.length));
+    resultSheet(
+      context,
+      icon: Icons.receipt_long,
+      color: pct >= 50 ? Colors.green : Colors.orange,
+      title: 'Eco score: $pct%',
+      subtitle: pct >= 50 ? 'Nice, mostly eco-friendly!' : 'Room to improve',
+      body: 'Eco-friendly: ${eco.isEmpty ? "none" : eco.join(", ")}\n'
+          'Harmful to environment: ${bad.isEmpty ? "none" : bad.join(", ")}',
+      actionLabel: 'Claim +$pts points',
+      onAction: () {
+        if (pts > 0) app.addPoints(pts);
+        toast(context, pts > 0 ? '+$pts eco points 🌱' : 'No points this time');
+      },
+    );
+  }
+
+  Future<void> _scanPackaging(BuildContext context) async {
+    final labels = await analyze(context, labelsOf);
+    if (labels == null || !context.mounted) return;
+    final eco = hasWord(labels, ecoPackWords);
+    final plastic = hasWord(labels, plasticPackWords);
+    if (eco && !plastic) {
+      resultSheet(
+        context,
+        icon: Icons.takeout_dining,
+        color: Colors.green,
+        title: 'Eco-friendly packaging ✅',
+        subtitle: 'Thanks for choosing plastic-free!',
+        actionLabel: 'Claim +5 points',
+        onAction: () {
+          app.addPoints(5);
+          toast(context, '+5 eco points 🌱');
+        },
+      );
+    } else if (plastic) {
+      resultSheet(
+        context,
+        icon: Icons.block,
+        color: Colors.red,
+        title: 'Plastic packaging detected',
+        subtitle: 'No points this time',
+        body: 'Ask the restaurant for paper, bamboo or reusable packaging.',
+      );
+    } else {
+      toast(context, 'Could not tell the packaging type. I saw: ${labels.take(3).join(", ")}');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tiles = <List<dynamic>>[
+      [Icons.camera_alt, 'Scan waste', 'AI + disposal proof', _scanWaste],
+      [Icons.local_shipping, 'Garbage truck', 'Points by size', _scanTruck],
+      [Icons.receipt_long, 'Grocery bill', 'Eco score', _scanBill],
+      [Icons.takeout_dining, 'Eco packaging', 'Plastic-free food', _scanPackaging],
+    ];
+    return ListenableBuilder(
+      listenable: app,
+      builder: (context, _) => ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  _stat('${app.points}', 'Eco points', Icons.stars),
+                  _stat('${app.streak}', 'Day streak', Icons.local_fire_department),
+                  _stat('${app.count}', 'Actions', Icons.recycling),
+                ],
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              'Disposal points today: ${app.todayPts}/$dailyCap'
+              '${app.demoMode ? "   •   DEMO MODE" : ""}',
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 12),
+            ),
+          ),
+          const SizedBox(height: 8),
+          GridView.count(
+            crossAxisCount: 2,
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            mainAxisSpacing: 10,
+            crossAxisSpacing: 10,
+            childAspectRatio: 1.25,
+            children: [
+              for (final t in tiles)
+                Card(
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: () => (t[3] as Future<void> Function(BuildContext))(context),
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(t[0] as IconData, size: 36, color: Colors.green),
+                          const SizedBox(height: 6),
+                          Text(t[1] as String,
+                              style: const TextStyle(fontWeight: FontWeight.bold)),
+                          Text(t[2] as String,
+                              style: const TextStyle(fontSize: 12),
+                              textAlign: TextAlign.center),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: () => showModalBottomSheet(
+              context: context,
+              isScrollControlled: true,
+              builder: (_) => const TrashBagSheet(),
+            ),
+            icon: const Icon(Icons.verified_user),
+            label: const Text('Trash bag two-way verification'),
+            style: OutlinedButton.styleFrom(padding: const EdgeInsets.all(14)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _stat(String v, String l, IconData i) => Column(children: [
+        Icon(i, color: Colors.green),
+        Text(v, style: const TextStyle(fontSize: 26, fontWeight: FontWeight.bold)),
+        Text(l, style: const TextStyle(fontSize: 12)),
+      ]);
+}
+
+// ---------------------------------------------------------------------
+//  TRASH BAG: two-way verification (user code + collector confirms)
+// ---------------------------------------------------------------------
+
+class TrashBagSheet extends StatefulWidget {
+  const TrashBagSheet({super.key});
+
+  @override
+  State<TrashBagSheet> createState() => _TrashBagSheetState();
+}
+
+class _TrashBagSheetState extends State<TrashBagSheet> {
+  String? code;
+  final _c = TextEditingController();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+          24, 24, 24, 24 + MediaQuery.of(context).viewInsets.bottom),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.verified_user, size: 48, color: Colors.green),
+          const SizedBox(height: 8),
+          const Text('Two-way verification',
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 8),
+          if (code == null) ...[
+            const Text(
+                'Step 1: You confirm your trash is bagged and ready. You get a code to share with the collector.',
+                textAlign: TextAlign.center),
+            const SizedBox(height: 16),
+            FilledButton(
+              onPressed: () => setState(() => code = '${Random().nextInt(9000) + 1000}'),
+              child: const Text('My trash is ready, get code'),
+            ),
+          ] else ...[
+            Text('Your code: $code',
+                style: const TextStyle(fontSize: 28, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 4),
+            const Text('Step 2: The collector enters this code when they pick up the bag.',
+                textAlign: TextAlign.center),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _c,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(
+                  labelText: 'Collector enters code', border: OutlineInputBorder()),
+            ),
+            const SizedBox(height: 12),
+            FilledButton(
+              onPressed: () {
+                if (_c.text.trim() == code) {
+                  app.addPoints(3);
+                  Navigator.pop(context);
+                  toast(context, 'Verified by both sides! +3 eco points 🌱');
+                } else {
+                  toast(context, 'Wrong code, try again');
+                }
+              },
+              child: const Text('Confirm handover'),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------
+//  DONATE (clothes + stationery): points only after center verifies
+// ---------------------------------------------------------------------
+
+class DonatePage extends StatelessWidget {
+  const DonatePage({super.key});
+
+  Future<void> _scan(BuildContext context) async {
+    final labels = await analyze(context, labelsOf);
+    if (labels == null || !context.mounted) return;
+    String? type;
+    if (hasWord(labels, clothesWords)) {
+      type = 'Clothes';
+    } else if (hasWord(labels, stationeryWords)) {
+      type = 'Stationery';
+    }
+    final t = type;
+    if (t == null) {
+      toast(context, 'Not sure if that is clothes or stationery. I saw: ${labels.take(3).join(", ")}');
+      return;
+    }
+    final pts = t == 'Clothes' ? 15 : 10;
+    final centers = t == 'Clothes' ? clothesCenters : stationeryCenters;
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Text('$t detected',
+                style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 6),
+            Text('No points for scanning. You earn $pts points after the center verifies your donation.',
+                textAlign: TextAlign.center),
+            const SizedBox(height: 12),
+            const Text('Nearby donation centers',
+                style: TextStyle(fontWeight: FontWeight.bold)),
+            for (final c in centers)
+              ListTile(
+                leading: const Icon(Icons.place, color: Colors.green),
+                title: Text(c[0]),
+                subtitle: Text('${c[1]} away'),
+                trailing: TextButton(
+                  onPressed: () {
+                    app.addPending('$t|${c[0]}|$pts');
+                    Navigator.pop(ctx);
+                    toast(context, 'Added to pending donations');
+                  },
+                  child: const Text('Donate here'),
+                ),
+              ),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: app,
+      builder: (context, _) => ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          FilledButton.icon(
+            onPressed: () => _scan(context),
+            icon: const Icon(Icons.camera_alt),
+            label: const Text('Scan clothes or stationery'),
+            style: FilledButton.styleFrom(padding: const EdgeInsets.all(16)),
+          ),
+          const SizedBox(height: 8),
+          const Card(
+            child: Padding(
+              padding: EdgeInsets.all(12),
+              child: Text('Scanning shows you nearby donation centers but gives no points. '
+                  'Points are added only after the center verifies your donation.'),
+            ),
+          ),
+          const SizedBox(height: 16),
+          const Text('Pending donations',
+              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+          if (app.pending.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(24),
+              child: Center(child: Text('No pending donations')),
+            ),
+          for (var i = 0; i < app.pending.length; i++)
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.hourglass_top, color: Colors.orange),
+                title: Text('${app.pending[i].split('|')[0]} to ${app.pending[i].split('|')[1]}'),
+                subtitle: Text('Waiting for center verification (+${app.pending[i].split('|')[2]} pts)'),
+                trailing: TextButton(
+                  onPressed: () {
+                    app.verifyPending(i);
+                    toast(context, 'Center verified your donation 🎉');
+                  },
+                  child: const Text('Center verifies\n(demo)', textAlign: TextAlign.center),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------
+//  MARKETPLACE: spend eco points
+// ---------------------------------------------------------------------
+
+class MarketPage extends StatelessWidget {
+  const MarketPage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: app,
+      builder: (context, _) => ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Card(
+            color: Colors.green.withOpacity(0.12),
+            child: ListTile(
+              leading: const Icon(Icons.stars, color: Colors.green),
+              title: Text('${app.points} eco points',
+                  style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+              subtitle: const Text('Spend them on eco-friendly products'),
+            ),
+          ),
+          for (final p in products)
+            Card(
+              child: ListTile(
+                leading: CircleAvatar(
+                  backgroundColor: Colors.green.withOpacity(0.15),
+                  child: Icon(p.icon, color: Colors.green),
+                ),
+                title: Text(p.name),
+                subtitle: Text('${p.cost} points'),
+                trailing: FilledButton(
+                  onPressed: app.points >= p.cost
+                      ? () {
+                          if (app.spend(p.cost)) toast(context, 'Redeemed: ${p.name} 🎁');
+                        }
+                      : null,
+                  child: Text(app.points >= p.cost ? 'Redeem' : 'Need ${p.cost - app.points}'),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------
+//  EVENTS: nearby community events (no points)
+// ---------------------------------------------------------------------
+
+class EventsPage extends StatelessWidget {
+  const EventsPage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: app,
+      builder: (context, _) => ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Text('Events near ${app.city.isEmpty ? "you" : app.city}',
+              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 4),
+          const Text('Events are for community awareness. No eco points are given for attending.'),
+          const SizedBox(height: 8),
+          for (final e in events)
+            Card(
+              child: ListTile(
+                leading: const CircleAvatar(child: Icon(Icons.event)),
+                title: Text(e[0]),
+                subtitle: Text('${e[1]}  •  ${e[2]}'),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
